@@ -53,6 +53,16 @@ import (
 //
 // Replace panics if a value (or annotation target) is an untyped nil or an error.
 //
+// # Transformation chain
+//
+// Within each module, replacements and decorations form a single
+// transformation chain: replacements apply after the original candidates
+// have been determined and before any decoration or injection, and they
+// affect only their target types. A replacement and a decoration
+// targeting the same type in the same module do not conflict; the
+// decoration observes the replaced value regardless of the order in
+// which the two were declared.
+//
 // # Replace Caveats
 //
 // As mentioned above, Replace uses the most specific type of the provided

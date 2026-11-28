@@ -128,6 +128,16 @@ import (
 // Types returned by a decorator that are not already in the graph
 // will be ignored.
 //
+// # Transformation chain
+//
+// Within each module, replacements (fx.Replace) and decorations form a
+// single transformation chain: all replacements apply first, then
+// decorations apply in declaration order. A decorator targeting a type
+// that was replaced in the same module observes the replaced value, no
+// matter which of the two was declared first. Decorations in nested
+// modules observe the final values of their ancestor scopes, and never
+// leak values into sibling or parent scopes.
+//
 // # Decorator scope
 //
 // Modifications made to the Fx graph with fx.Decorate are scoped to the
@@ -217,21 +227,15 @@ type decorator struct {
 	ReplaceType reflect.Type // set only if IsReplace
 }
 
-func runDecorator(c container, d decorator, opts ...dig.DecorateOption) (err error) {
-	decorator := d.Target
+// runDecorator registers a single transformation target with the
+// container. The target has already been built (any fx.Annotate
+// annotations applied) by the transformation chain; d describes the
+// original fx.Decorate/fx.Replace call site for error reporting.
+func runDecorator(c container, target any, d decorator, opts ...dig.DecorateOption) (err error) {
 	defer func() {
 		if err != nil {
-			err = fmt.Errorf("fx.Decorate(%v) from:\n%+vFailed: %w", decorator, d.Stack, err)
+			err = fmt.Errorf("fx.Decorate(%v) from:\n%+vFailed: %w", d.Target, d.Stack, err)
 		}
 	}()
-
-	switch decorator := decorator.(type) {
-	case annotated:
-		if dcor, derr := decorator.Build(); derr == nil {
-			err = c.Decorate(dcor, opts...)
-		}
-	default:
-		err = c.Decorate(decorator, opts...)
-	}
-	return
+	return c.Decorate(target, opts...)
 }

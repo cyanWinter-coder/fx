@@ -11,7 +11,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
-- No changes yet.
+
+### Changed
+- `fx.Replace` and `fx.Decorate` now form a single, deterministic
+  transformation chain within each module: replacements apply after the
+  original candidates are determined and before any decoration or
+  injection, and decorations apply in declaration order. A replacement
+  and a decoration targeting the same type in the same module no longer
+  conflict; the decoration transforms the replaced value. The chain is
+  validated and composed before anything is registered, so a failure
+  leaves the dependency graph unmodified.
 
 ## [1.24.0](https://github.com/uber-go/fx/compare/v1.23.0...v1.24.0) - 2025-05-13
 

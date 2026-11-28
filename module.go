@@ -21,6 +21,7 @@
 package fx
 
 import (
+	"errors"
 	"fmt"
 
 	"go.uber.org/dig"
@@ -343,10 +344,8 @@ func (m *module) invoke(i invoke) (err error) {
 }
 
 func (m *module) decorateAll() error {
-	for _, d := range m.decorators {
-		if err := m.decorate(d); err != nil {
-			return err
-		}
+	if err := m.applyTransforms(); err != nil {
+		return err
 	}
 
 	for _, m := range m.modules {
@@ -357,12 +356,81 @@ func (m *module) decorateAll() error {
 	return nil
 }
 
-func (m *module) decorate(d decorator) (err error) {
-	if d.IsReplace {
-		return m.replace(d)
+// applyTransforms builds this module's unified candidate-value
+// transformation chain (replacements, then decorations) and registers it
+// with the container. The chain is validated and composed in full before
+// anything is registered, so a failure at any step leaves the dependency
+// graph unmodified.
+func (m *module) applyTransforms() error {
+	if len(m.decorators) == 0 {
+		return nil
 	}
 
-	funcName := fxreflect.FuncName(d.Target)
+	regs, err := buildTransformChain(m.decorators)
+	if err != nil {
+		var cerr *chainError
+		if errors.As(err, &cerr) && cerr.step != nil {
+			werr := fmt.Errorf("fx.Decorate(%v) from:\n%+vFailed: %w",
+				cerr.step.dec.Target, cerr.step.dec.Stack, cerr.err)
+			m.logTransformEvent(cerr.step, werr)
+			return werr
+		}
+		return err
+	}
+
+	for _, reg := range regs {
+		if err := m.applyTransform(reg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyTransform applies a single planned registration from the module's
+// transformation chain.
+func (m *module) applyTransform(reg plannedRegistration) error {
+	if reg.decorate == nil {
+		return m.replace(reg.replaces[0], reg.target)
+	}
+
+	// Replacements absorbed into this registration apply before the
+	// decoration; log an event for each of them.
+	for _, r := range reg.replaces {
+		m.log.LogEvent(&fxevent.Replaced{
+			ModuleName:      m.name,
+			StackTrace:      r.dec.Stack.Strings(),
+			ModuleTrace:     append([]string{r.dec.Stack[0].String()}, m.trace...),
+			OutputTypeNames: []string{r.dec.ReplaceType.String()},
+		})
+	}
+	return m.decorate(reg.decorate, reg.target)
+}
+
+// logTransformEvent logs a Decorated or Replaced event for a chain step
+// that failed before its registration was applied.
+func (m *module) logTransformEvent(step *chainStep, err error) {
+	if step.dec.IsReplace {
+		typeName := step.dec.ReplaceType.String()
+		m.log.LogEvent(&fxevent.Replaced{
+			ModuleName:      m.name,
+			StackTrace:      step.dec.Stack.Strings(),
+			ModuleTrace:     append([]string{step.dec.Stack[0].String()}, m.trace...),
+			OutputTypeNames: []string{typeName},
+			Err:             err,
+		})
+		return
+	}
+	m.log.LogEvent(&fxevent.Decorated{
+		DecoratorName: fxreflect.FuncName(step.dec.Target),
+		StackTrace:    step.dec.Stack.Strings(),
+		ModuleTrace:   append([]string{step.dec.Stack[0].String()}, m.trace...),
+		ModuleName:    m.name,
+		Err:           err,
+	})
+}
+
+func (m *module) decorate(d *chainStep, target any) (err error) {
+	funcName := fxreflect.FuncName(d.dec.Target)
 	var info dig.DecorateInfo
 	opts := []dig.DecorateOption{
 		dig.FillDecorateInfo(&info),
@@ -384,7 +452,7 @@ func (m *module) decorate(d decorator) (err error) {
 		}),
 	}
 
-	err = runDecorator(m.scope, d, opts...)
+	err = runDecorator(m.scope, target, d.dec, opts...)
 	outputNames := make([]string, len(info.Outputs))
 	for i, o := range info.Outputs {
 		outputNames[i] = o.String()
@@ -392,8 +460,8 @@ func (m *module) decorate(d decorator) (err error) {
 
 	m.log.LogEvent(&fxevent.Decorated{
 		DecoratorName:   funcName,
-		StackTrace:      d.Stack.Strings(),
-		ModuleTrace:     append([]string{d.Stack[0].String()}, m.trace...),
+		StackTrace:      d.dec.Stack.Strings(),
+		ModuleTrace:     append([]string{d.dec.Stack[0].String()}, m.trace...),
 		ModuleName:      m.name,
 		OutputTypeNames: outputNames,
 		Err:             err,
@@ -402,8 +470,8 @@ func (m *module) decorate(d decorator) (err error) {
 	return err
 }
 
-func (m *module) replace(d decorator) error {
-	typeName := d.ReplaceType.String()
+func (m *module) replace(d *chainStep, target any) error {
+	typeName := d.dec.ReplaceType.String()
 	opts := []dig.DecorateOption{
 		dig.WithDecoratorBeforeCallback(func(bci dig.BeforeCallbackInfo) {
 			m.log.LogEvent(&fxevent.BeforeRun{
@@ -423,11 +491,11 @@ func (m *module) replace(d decorator) error {
 		}),
 	}
 
-	err := runDecorator(m.scope, d, opts...)
+	err := runDecorator(m.scope, target, d.dec, opts...)
 	m.log.LogEvent(&fxevent.Replaced{
 		ModuleName:      m.name,
-		StackTrace:      d.Stack.Strings(),
-		ModuleTrace:     append([]string{d.Stack[0].String()}, m.trace...),
+		StackTrace:      d.dec.Stack.Strings(),
+		ModuleTrace:     append([]string{d.dec.Stack[0].String()}, m.trace...),
 		OutputTypeNames: []string{typeName},
 		Err:             err,
 	})
