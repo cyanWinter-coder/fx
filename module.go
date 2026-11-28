@@ -22,6 +22,7 @@ package fx
 
 import (
 	"fmt"
+	"slices"
 
 	"go.uber.org/dig"
 	"go.uber.org/fx/fxevent"
@@ -109,6 +110,7 @@ func (o moduleOption) apply(mod *module) {
 		name:   o.name,
 		parent: mod,
 		trace:  trace,
+		path:   append(slices.Clone(mod.path), o.name),
 		app:    mod.app,
 	}
 	for _, opt := range o.options {
@@ -121,6 +123,7 @@ type module struct {
 	parent         *module
 	name           string
 	trace          []string
+	path           []string
 	scope          scope
 	provides       []provide
 	invokes        []invoke
@@ -130,6 +133,19 @@ type module struct {
 	log            fxevent.Logger
 	fallbackLogger fxevent.Logger
 	logConstructor *provide
+}
+
+// logEvent stamps the event with the correlation metadata of the
+// application's current run and this module's full path, then logs it to
+// the module's current logger. Stamping happens before any buffering so
+// that events flushed later still carry the metadata of the run that
+// produced them.
+func (m *module) logEvent(event fxevent.Event) {
+	fxevent.SetEventInfo(event, fxevent.EventInfo{
+		RunID:      m.app.currentRunID(),
+		ModulePath: m.path,
+	})
+	m.log.LogEvent(event)
 }
 
 // scope is a private wrapper interface for dig.Container and dig.Scope.
@@ -196,14 +212,14 @@ func (m *module) provide(p provide) {
 		dig.FillProvideInfo(&info),
 		dig.Export(!p.Private),
 		dig.WithProviderBeforeCallback(func(bci dig.BeforeCallbackInfo) {
-			m.log.LogEvent(&fxevent.BeforeRun{
+			m.logEvent(&fxevent.BeforeRun{
 				Name:       funcName,
 				Kind:       "provide",
 				ModuleName: m.name,
 			})
 		}),
 		dig.WithProviderCallback(func(ci dig.CallbackInfo) {
-			m.log.LogEvent(&fxevent.Run{
+			m.logEvent(&fxevent.Run{
 				Name:       funcName,
 				Kind:       "provide",
 				ModuleName: m.name,
@@ -221,7 +237,7 @@ func (m *module) provide(p provide) {
 		outputNames[i] = o.String()
 	}
 
-	m.log.LogEvent(&fxevent.Provided{
+	m.logEvent(&fxevent.Provided{
 		ConstructorName: funcName,
 		StackTrace:      p.Stack.Strings(),
 		ModuleTrace:     append([]string{p.Stack[0].String()}, m.trace...),
@@ -237,14 +253,14 @@ func (m *module) supply(p provide) {
 	opts := []dig.ProvideOption{
 		dig.Export(!p.Private),
 		dig.WithProviderBeforeCallback(func(bci dig.BeforeCallbackInfo) {
-			m.log.LogEvent(&fxevent.BeforeRun{
+			m.logEvent(&fxevent.BeforeRun{
 				Name:       fmt.Sprintf("stub(%v)", typeName),
 				Kind:       "supply",
 				ModuleName: m.name,
 			})
 		}),
 		dig.WithProviderCallback(func(ci dig.CallbackInfo) {
-			m.log.LogEvent(&fxevent.Run{
+			m.logEvent(&fxevent.Run{
 				Name:       fmt.Sprintf("stub(%v)", typeName),
 				Kind:       "supply",
 				Runtime:    ci.Runtime,
@@ -257,7 +273,7 @@ func (m *module) supply(p provide) {
 		m.app.err = err
 	}
 
-	m.log.LogEvent(&fxevent.Supplied{
+	m.logEvent(&fxevent.Supplied{
 		TypeName:    typeName,
 		StackTrace:  p.Stack.Strings(),
 		ModuleTrace: append([]string{p.Stack[0].String()}, m.trace...),
@@ -291,7 +307,7 @@ func (m *module) installEventLogger(buffer *logBuffer) (err error) {
 	p := m.logConstructor
 	fname := fxreflect.FuncName(p.Target)
 	defer func() {
-		m.log.LogEvent(&fxevent.LoggerInitialized{
+		m.logEvent(&fxevent.LoggerInitialized{
 			Err:             err,
 			ConstructorName: fname,
 		})
@@ -328,12 +344,12 @@ func (m *module) invokeAll() error {
 
 func (m *module) invoke(i invoke) (err error) {
 	fnName := fxreflect.FuncName(i.Target)
-	m.log.LogEvent(&fxevent.Invoking{
+	m.logEvent(&fxevent.Invoking{
 		FunctionName: fnName,
 		ModuleName:   m.name,
 	})
 	err = runInvoke(m.scope, i)
-	m.log.LogEvent(&fxevent.Invoked{
+	m.logEvent(&fxevent.Invoked{
 		FunctionName: fnName,
 		ModuleName:   m.name,
 		Err:          err,
@@ -367,14 +383,14 @@ func (m *module) decorate(d decorator) (err error) {
 	opts := []dig.DecorateOption{
 		dig.FillDecorateInfo(&info),
 		dig.WithDecoratorBeforeCallback(func(bci dig.BeforeCallbackInfo) {
-			m.log.LogEvent(&fxevent.BeforeRun{
+			m.logEvent(&fxevent.BeforeRun{
 				Name:       funcName,
 				Kind:       "decorate",
 				ModuleName: m.name,
 			})
 		}),
 		dig.WithDecoratorCallback(func(ci dig.CallbackInfo) {
-			m.log.LogEvent(&fxevent.Run{
+			m.logEvent(&fxevent.Run{
 				Name:       funcName,
 				Kind:       "decorate",
 				ModuleName: m.name,
@@ -390,7 +406,7 @@ func (m *module) decorate(d decorator) (err error) {
 		outputNames[i] = o.String()
 	}
 
-	m.log.LogEvent(&fxevent.Decorated{
+	m.logEvent(&fxevent.Decorated{
 		DecoratorName:   funcName,
 		StackTrace:      d.Stack.Strings(),
 		ModuleTrace:     append([]string{d.Stack[0].String()}, m.trace...),
@@ -406,14 +422,14 @@ func (m *module) replace(d decorator) error {
 	typeName := d.ReplaceType.String()
 	opts := []dig.DecorateOption{
 		dig.WithDecoratorBeforeCallback(func(bci dig.BeforeCallbackInfo) {
-			m.log.LogEvent(&fxevent.BeforeRun{
+			m.logEvent(&fxevent.BeforeRun{
 				Name:       fmt.Sprintf("stub(%v)", typeName),
 				Kind:       "replace",
 				ModuleName: m.name,
 			})
 		}),
 		dig.WithDecoratorCallback(func(ci dig.CallbackInfo) {
-			m.log.LogEvent(&fxevent.Run{
+			m.logEvent(&fxevent.Run{
 				Name:       fmt.Sprintf("stub(%v)", typeName),
 				Kind:       "replace",
 				ModuleName: m.name,
@@ -424,7 +440,7 @@ func (m *module) replace(d decorator) error {
 	}
 
 	err := runDecorator(m.scope, d, opts...)
-	m.log.LogEvent(&fxevent.Replaced{
+	m.logEvent(&fxevent.Replaced{
 		ModuleName:      m.name,
 		StackTrace:      d.Stack.Strings(),
 		ModuleTrace:     append([]string{d.Stack[0].String()}, m.trace...),

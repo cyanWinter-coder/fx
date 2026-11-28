@@ -11,7 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
-- No changes yet.
+
+### Added
+- All Fx events now carry correlation metadata (`fxevent.EventInfo`): a run
+  ID shared by every event of the same application run, and the full module
+  path of the event's origin. A new run ID is issued when the application is
+  started again after a failed startup, while late events (e.g. rollback or
+  timed-out hooks) remain attributed to their original run. Use
+  `fxevent.EventInfoOf` to read the metadata from any event. Console output
+  is unchanged.
 
 ## [1.24.0](https://github.com/uber-go/fx/compare/v1.23.0...v1.24.0) - 2025-05-13
 

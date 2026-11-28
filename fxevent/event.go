@@ -28,6 +28,49 @@ import (
 // Event defines an event emitted by fx.
 type Event interface {
 	event() // Only fxlog can implement this interface.
+
+	setEventInfo(EventInfo)
+	eventInfo() EventInfo
+}
+
+// EventInfo carries correlation metadata attached to every event emitted
+// by Fx. It identifies which run of the application produced the event,
+// and where in the module tree the event originated.
+type EventInfo struct {
+	// RunID identifies the run of the application that emitted this
+	// event. All events emitted during a single run of an application --
+	// constructors, provides, invokes, and lifecycle events -- share the
+	// same RunID. A new RunID is issued each time the application is
+	// started again after a previous run; events that arrive late from a
+	// prior run retain that run's RunID.
+	RunID uint64
+
+	// ModulePath is the full path of module names from the root of the
+	// application to the module that emitted this event, in order. It is
+	// empty for events emitted at the top level of the application.
+	//
+	// Unlike ModuleName, which holds only the name of the immediate
+	// module, ModulePath allows recovering the exact location of the
+	// event within nested modules.
+	ModulePath []string
+}
+
+func (i *EventInfo) setEventInfo(info EventInfo) { *i = info }
+
+func (i EventInfo) eventInfo() EventInfo { return i }
+
+// SetEventInfo attaches the given correlation metadata to an event.
+//
+// Fx calls this on every event before dispatching it to the event logger,
+// so that events produced by the same run of an application can be
+// correlated with each other, even across nested modules.
+func SetEventInfo(e Event, info EventInfo) {
+	e.setEventInfo(info)
+}
+
+// EventInfoOf returns the correlation metadata Fx attached to an event.
+func EventInfoOf(e Event) EventInfo {
+	return e.eventInfo()
 }
 
 // Passing events by type to make Event hashable in the future.
@@ -52,6 +95,7 @@ func (*LoggerInitialized) event() {}
 
 // OnStartExecuting is emitted before an OnStart hook is executed.
 type OnStartExecuting struct {
+	EventInfo
 	// FunctionName is the name of the function that will be executed.
 	FunctionName string
 
@@ -62,6 +106,7 @@ type OnStartExecuting struct {
 
 // OnStartExecuted is emitted after an OnStart hook has been executed.
 type OnStartExecuted struct {
+	EventInfo
 	// FunctionName is the name of the function that was executed.
 	FunctionName string
 
@@ -82,6 +127,7 @@ type OnStartExecuted struct {
 
 // OnStopExecuting is emitted before an OnStop hook is executed.
 type OnStopExecuting struct {
+	EventInfo
 	// FunctionName is the name of the function that will be executed.
 	FunctionName string
 
@@ -92,6 +138,7 @@ type OnStopExecuting struct {
 
 // OnStopExecuted is emitted after an OnStop hook has been executed.
 type OnStopExecuted struct {
+	EventInfo
 	// FunctionName is the name of the function that was executed.
 	FunctionName string
 
@@ -108,6 +155,7 @@ type OnStopExecuted struct {
 
 // Supplied is emitted after a value is added with fx.Supply.
 type Supplied struct {
+	EventInfo
 	// TypeName is the name of the type of value that was added.
 	TypeName string
 
@@ -126,6 +174,7 @@ type Supplied struct {
 
 // Provided is emitted when a constructor is provided to Fx.
 type Provided struct {
+	EventInfo
 	// ConstructorName is the name of the constructor that was provided to
 	// Fx.
 	ConstructorName string
@@ -153,6 +202,7 @@ type Provided struct {
 
 // Replaced is emitted when a value replaces a type in Fx.
 type Replaced struct {
+	EventInfo
 	// OutputTypeNames is a list of names of types that were replaced.
 	OutputTypeNames []string
 
@@ -171,6 +221,7 @@ type Replaced struct {
 
 // Decorated is emitted when a decorator is executed in Fx.
 type Decorated struct {
+	EventInfo
 	// DecoratorName is the name of the decorator function that was
 	// provided to Fx.
 	DecoratorName string
@@ -195,6 +246,7 @@ type Decorated struct {
 // BeforeRun is emitted before a constructor, decorator, or supply/replace stub is run by Fx.
 // When complete, a Run will be emitted.
 type BeforeRun struct {
+	EventInfo
 	// Name is the name of the function that will be run.
 	Name string
 
@@ -208,6 +260,7 @@ type BeforeRun struct {
 
 // Run is emitted after a constructor, decorator, or supply/replace stub is run by Fx.
 type Run struct {
+	EventInfo
 	// Name is the name of the function that was run.
 	Name string
 
@@ -228,6 +281,7 @@ type Run struct {
 
 // Invoking is emitted before we invoke a function specified with fx.Invoke.
 type Invoking struct {
+	EventInfo
 	// FunctionName is the name of the function that will be invoked.
 	FunctionName string
 
@@ -238,6 +292,7 @@ type Invoking struct {
 // Invoked is emitted after we invoke a function specified with fx.Invoke,
 // whether it succeeded or failed.
 type Invoked struct {
+	EventInfo
 	// Functionname is the name of the function that was invoked.
 	FunctionName string
 
@@ -255,6 +310,7 @@ type Invoked struct {
 // Started is emitted when an application is started successfully and/or it
 // errored.
 type Started struct {
+	EventInfo
 	// Err is non-nil if the application failed to start successfully.
 	Err error
 }
@@ -263,6 +319,7 @@ type Started struct {
 // after starting. This may happen with fx.Shutdowner or by sending a signal to
 // the application on the command line.
 type Stopping struct {
+	EventInfo
 	// Signal is the signal that caused this shutdown.
 	Signal os.Signal
 }
@@ -270,6 +327,7 @@ type Stopping struct {
 // Stopped is emitted when the application has finished shutting down, whether
 // successfully or not.
 type Stopped struct {
+	EventInfo
 	// Err is non-nil if errors were encountered during shutdown.
 	Err error
 }
@@ -277,6 +335,7 @@ type Stopped struct {
 // RollingBack is emitted when the application failed to start up due to an
 // error, and is being rolled back.
 type RollingBack struct {
+	EventInfo
 	// StartErr is the error that caused this rollback.
 	StartErr error
 }
@@ -284,6 +343,7 @@ type RollingBack struct {
 // RolledBack is emitted after a service has been rolled back, whether it
 // succeeded or not.
 type RolledBack struct {
+	EventInfo
 	// Err is non-nil if the rollback failed.
 	Err error
 }
@@ -291,6 +351,7 @@ type RolledBack struct {
 // LoggerInitialized is emitted when a logger supplied with fx.WithLogger is
 // instantiated, or if it fails to instantiate.
 type LoggerInitialized struct {
+	EventInfo
 	// ConstructorName is the name of the constructor that builds this
 	// logger.
 	ConstructorName string

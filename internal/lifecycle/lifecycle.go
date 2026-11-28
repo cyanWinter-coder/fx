@@ -168,6 +168,30 @@ func New(logger fxevent.Logger, clock fxclock.Clock) *Lifecycle {
 	return &Lifecycle{logger: logger, clock: clock}
 }
 
+// loggerContextKey is the context key WithLogger stores a logger under.
+type loggerContextKey struct{}
+
+// WithLogger returns a context that causes Start and Stop to emit their
+// events to the given logger instead of the logger the Lifecycle was
+// built with.
+//
+// This lets callers attribute lifecycle events to a specific run of the
+// application: events emitted through the returned context keep using
+// this logger even if they are emitted late, after the context has
+// expired or after another run has begun.
+func WithLogger(ctx context.Context, logger fxevent.Logger) context.Context {
+	return context.WithValue(ctx, loggerContextKey{}, logger)
+}
+
+// loggerFor returns the logger to emit events to for a Start or Stop call
+// running with the given context.
+func (l *Lifecycle) loggerFor(ctx context.Context) fxevent.Logger {
+	if logger, ok := ctx.Value(loggerContextKey{}).(fxevent.Logger); ok && logger != nil {
+		return logger
+	}
+	return l.logger
+}
+
 // Append adds a Hook to the lifecycle.
 func (l *Lifecycle) Append(hook Hook) {
 	// Save the caller's stack frame to report file/line number.
@@ -195,6 +219,8 @@ func (l *Lifecycle) Start(ctx context.Context) error {
 	l.startRecords = make(HookRecords, 0, len(l.hooks))
 	l.mu.Unlock()
 
+	logger := l.loggerFor(ctx)
+
 	returnState := incompleteStart
 	defer func() {
 		l.mu.Lock()
@@ -213,7 +239,7 @@ func (l *Lifecycle) Start(ctx context.Context) error {
 			l.runningHook = hook
 			l.mu.Unlock()
 
-			runtime, err := l.runStartHook(ctx, hook)
+			runtime, err := l.runStartHook(ctx, logger, hook)
 			if err != nil {
 				return err
 			}
@@ -233,18 +259,18 @@ func (l *Lifecycle) Start(ctx context.Context) error {
 	return nil
 }
 
-func (l *Lifecycle) runStartHook(ctx context.Context, hook Hook) (runtime time.Duration, err error) {
+func (l *Lifecycle) runStartHook(ctx context.Context, logger fxevent.Logger, hook Hook) (runtime time.Duration, err error) {
 	funcName := hook.OnStartName
 	if len(funcName) == 0 {
 		funcName = fxreflect.FuncName(hook.OnStart)
 	}
 
-	l.logger.LogEvent(&fxevent.OnStartExecuting{
+	logger.LogEvent(&fxevent.OnStartExecuting{
 		CallerName:   hook.callerFrame.Function,
 		FunctionName: funcName,
 	})
 	defer func() {
-		l.logger.LogEvent(&fxevent.OnStartExecuted{
+		logger.LogEvent(&fxevent.OnStartExecuted{
 			CallerName:   hook.callerFrame.Function,
 			FunctionName: funcName,
 			Runtime:      runtime,
@@ -285,6 +311,8 @@ func (l *Lifecycle) Stop(ctx context.Context) error {
 	numStarted := l.numStarted
 	l.mu.Unlock()
 
+	logger := l.loggerFor(ctx)
+
 	// Run backward from last successful OnStart.
 	var errs []error
 	for ; numStarted > 0; numStarted-- {
@@ -300,7 +328,7 @@ func (l *Lifecycle) Stop(ctx context.Context) error {
 		l.runningHook = hook
 		l.mu.Unlock()
 
-		runtime, err := l.runStopHook(ctx, hook)
+		runtime, err := l.runStopHook(ctx, logger, hook)
 		if err != nil {
 			// For best-effort cleanup, keep going after errors.
 			errs = append(errs, err)
@@ -318,18 +346,18 @@ func (l *Lifecycle) Stop(ctx context.Context) error {
 	return multierr.Combine(errs...)
 }
 
-func (l *Lifecycle) runStopHook(ctx context.Context, hook Hook) (runtime time.Duration, err error) {
+func (l *Lifecycle) runStopHook(ctx context.Context, logger fxevent.Logger, hook Hook) (runtime time.Duration, err error) {
 	funcName := hook.OnStopName
 	if len(funcName) == 0 {
 		funcName = fxreflect.FuncName(hook.OnStop)
 	}
 
-	l.logger.LogEvent(&fxevent.OnStopExecuting{
+	logger.LogEvent(&fxevent.OnStopExecuting{
 		CallerName:   hook.callerFrame.Function,
 		FunctionName: funcName,
 	})
 	defer func() {
-		l.logger.LogEvent(&fxevent.OnStopExecuted{
+		logger.LogEvent(&fxevent.OnStopExecuted{
 			CallerName:   hook.callerFrame.Function,
 			FunctionName: funcName,
 			Runtime:      runtime,

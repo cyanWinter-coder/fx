@@ -375,6 +375,36 @@ func TestHookRecordsFormat(t *testing.T) {
 	})
 }
 
+func TestWithLogger(t *testing.T) {
+	t.Parallel()
+
+	var defaultSpy, ctxSpy fxlog.Spy
+
+	l := New(&defaultSpy, fxclock.System)
+	l.Append(Hook{
+		OnStart: func(context.Context) error { return nil },
+		OnStop:  func(context.Context) error { return nil },
+	})
+
+	// Events emitted through a context carrying a logger go to that
+	// logger instead of the lifecycle's default.
+	ctx := WithLogger(context.Background(), &ctxSpy)
+	require.NoError(t, l.Start(ctx))
+	assert.Equal(t,
+		[]string{"OnStartExecuting", "OnStartExecuted"},
+		ctxSpy.EventTypes())
+	assert.Empty(t, defaultSpy.EventTypes())
+
+	// A plain context falls back to the default logger.
+	require.NoError(t, l.Stop(context.Background()))
+	assert.Equal(t,
+		[]string{"OnStopExecuting", "OnStopExecuted"},
+		defaultSpy.EventTypes())
+	assert.Equal(t,
+		[]string{"OnStartExecuting", "OnStartExecuted"},
+		ctxSpy.EventTypes(), "context logger should not see events from other contexts")
+}
+
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }

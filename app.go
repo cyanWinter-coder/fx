@@ -28,6 +28,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/dig"
@@ -317,6 +318,15 @@ type App struct {
 	// Used to signal shutdowns.
 	receivers signalReceivers
 
+	// Identifies the current run of the application. All events emitted
+	// during one run -- provides, invokes, and lifecycle events -- share
+	// the same run ID, which is attached to each event before it reaches
+	// the event logger. A new ID is issued every time the application is
+	// started again after the first Start.
+	runMu      sync.Mutex
+	runID      uint64
+	runStarted bool
+
 	osExit func(code int) // os.Exit override; used for testing only
 }
 
@@ -427,6 +437,7 @@ func New(opts ...Option) *App {
 		startTimeout: DefaultTimeout,
 		stopTimeout:  DefaultTimeout,
 		receivers:    newSignalReceivers(),
+		runID:        1,
 	}
 	app.root = &module{
 		app: app,
@@ -525,6 +536,39 @@ func (app *App) log() fxevent.Logger {
 	return app.root.log
 }
 
+// beginRun marks the beginning of a start attempt and returns the run ID
+// for it. The first attempt reuses the ID assigned during New so that
+// initialization and the first start share one ID; every subsequent
+// attempt allocates a fresh ID.
+func (app *App) beginRun() uint64 {
+	app.runMu.Lock()
+	defer app.runMu.Unlock()
+	if app.runStarted {
+		app.runID++
+	}
+	app.runStarted = true
+	return app.runID
+}
+
+// currentRunID returns the ID of the application's current run.
+func (app *App) currentRunID() uint64 {
+	app.runMu.Lock()
+	defer app.runMu.Unlock()
+	return app.runID
+}
+
+// logEvent logs an event attributed to the application's current run.
+func (app *App) logEvent(event fxevent.Event) {
+	app.logEventForRun(app.currentRunID(), event)
+}
+
+// logEventForRun logs an event attributed to the given run of the
+// application.
+func (app *App) logEventForRun(runID uint64, event fxevent.Event) {
+	fxevent.SetEventInfo(event, fxevent.EventInfo{RunID: runID})
+	app.log().LogEvent(event)
+}
+
 // DotGraph contains a DOT language visualization of the dependency graph in
 // an Fx application. It is provided in the container by default at
 // initialization. On failure to build the dependency graph, it is attached
@@ -611,7 +655,7 @@ func (app *App) run(done func() <-chan ShutdownSignal) (exitCode int) {
 	}
 
 	sig := <-done()
-	app.log().LogEvent(&fxevent.Stopping{Signal: sig.Signal})
+	app.logEvent(&fxevent.Stopping{Signal: sig.Signal})
 	exitCode = sig.ExitCode
 
 	stopCtx, cancel := app.clock.WithTimeout(context.Background(), app.StopTimeout())
@@ -658,8 +702,9 @@ var (
 // Note that Start short-circuits immediately if the New constructor
 // encountered any errors in application initialization.
 func (app *App) Start(ctx context.Context) (err error) {
+	runID := app.beginRun()
 	defer func() {
-		app.log().LogEvent(&fxevent.Started{Err: err})
+		app.logEventForRun(runID, &fxevent.Started{Err: err})
 	}()
 
 	if app.err != nil {
@@ -667,9 +712,14 @@ func (app *App) Start(ctx context.Context) (err error) {
 		return app.err
 	}
 
+	// Attribute all lifecycle events of this attempt to this run, even
+	// those emitted late -- after the attempt's context has expired, or
+	// after a subsequent run has begun.
+	ctx = lifecycle.WithLogger(ctx, runLogger{app: app, runID: runID})
+
 	return withTimeout(ctx, &withTimeoutParams{
 		hook:      _onStartHook,
-		callback:  app.start,
+		callback:  func(ctx context.Context) error { return app.start(ctx, runID) },
 		lifecycle: app.lifecycle,
 		log:       app.log(),
 	})
@@ -679,13 +729,14 @@ func (app *App) Start(ctx context.Context) (err error) {
 // if the anon func returns an error, rollback methods will be called and related events emitted
 func (app *App) withRollback(
 	ctx context.Context,
+	runID uint64,
 	f func(context.Context) error,
 ) error {
 	if err := f(ctx); err != nil {
-		app.log().LogEvent(&fxevent.RollingBack{StartErr: err})
+		app.logEventForRun(runID, &fxevent.RollingBack{StartErr: err})
 
 		stopErr := app.lifecycle.Stop(ctx)
-		app.log().LogEvent(&fxevent.RolledBack{Err: stopErr})
+		app.logEventForRun(runID, &fxevent.RolledBack{Err: stopErr})
 
 		if stopErr != nil {
 			return multierr.Append(err, stopErr)
@@ -697,8 +748,8 @@ func (app *App) withRollback(
 	return nil
 }
 
-func (app *App) start(ctx context.Context) error {
-	return app.withRollback(ctx, func(ctx context.Context) error {
+func (app *App) start(ctx context.Context, runID uint64) error {
+	return app.withRollback(ctx, runID, func(ctx context.Context) error {
 		if err := app.lifecycle.Start(ctx); err != nil {
 			return err
 		}
@@ -715,7 +766,7 @@ func (app *App) start(ctx context.Context) error {
 // fail.
 func (app *App) Stop(ctx context.Context) (err error) {
 	defer func() {
-		app.log().LogEvent(&fxevent.Stopped{Err: err})
+		app.logEvent(&fxevent.Stopped{Err: err})
 	}()
 
 	cb := func(ctx context.Context) error {
@@ -826,5 +877,19 @@ func withTimeout(ctx context.Context, param *withTimeoutParams) error {
 type appLogger struct{ app *App }
 
 func (l appLogger) LogEvent(ev fxevent.Event) {
-	l.app.log().LogEvent(ev)
+	l.app.logEvent(ev)
+}
+
+// runLogger logs events to the app's current logger, attributing them to
+// a specific run of the application regardless of when they are emitted.
+// It is bound to a start attempt's context so that lifecycle events
+// emitted late -- for example, by a hook that outlives its start timeout
+// -- are still correlated with the run that produced them.
+type runLogger struct {
+	app   *App
+	runID uint64
+}
+
+func (l runLogger) LogEvent(ev fxevent.Event) {
+	l.app.logEventForRun(l.runID, ev)
 }

@@ -23,6 +23,7 @@ package fxevent
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"go.uber.org/goleak"
 )
 
@@ -54,6 +55,50 @@ func TestForCoverage(t *testing.T) {
 	for _, e := range events {
 		e.event()
 	}
+}
+
+// TestEventInfo verifies that correlation metadata can be attached to and
+// read back from every event type.
+func TestEventInfo(t *testing.T) {
+	t.Parallel()
+
+	events := []Event{
+		&OnStartExecuting{},
+		&OnStartExecuted{},
+		&OnStopExecuting{},
+		&OnStopExecuted{},
+		&Supplied{},
+		&Provided{},
+		&Replaced{},
+		&Decorated{},
+		&BeforeRun{},
+		&Run{},
+		&Invoking{},
+		&Invoked{},
+		&Stopping{},
+		&Stopped{},
+		&RollingBack{},
+		&RolledBack{},
+		&Started{},
+		&LoggerInitialized{},
+	}
+
+	want := EventInfo{
+		RunID:      42,
+		ModulePath: []string{"a", "b"},
+	}
+	for _, e := range events {
+		assert.Zero(t, EventInfoOf(e), "expected zero EventInfo before stamping: %T", e)
+		SetEventInfo(e, want)
+		assert.Equal(t, want, EventInfoOf(e), "EventInfo did not round-trip: %T", e)
+	}
+
+	// The metadata is also reachable directly from the concrete event
+	// types.
+	var provided Provided
+	SetEventInfo(&provided, want)
+	assert.Equal(t, want.RunID, provided.RunID)
+	assert.Equal(t, want.ModulePath, provided.ModulePath)
 }
 
 func TestMain(m *testing.M) {
