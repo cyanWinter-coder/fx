@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,10 +68,33 @@ func TestShutdown(t *testing.T) {
 		defer app.RequireStart().RequireStop()
 		assert.NoError(t, s.Shutdown(), "error returned from first shutdown call")
 
-		assert.EqualError(t, s.Shutdown(), "send terminated signal: 2/2 channels are blocked",
-			"unexpected error returned when shutdown is called with a blocked channel")
+		// The first broadcast filled the buffered channels; a second
+		// Shutdown is idempotent: it must not re-broadcast (and therefore
+		// not report blocked channels) and must not run cleanup again.
+		assert.NoError(t, s.Shutdown(), "repeated shutdown must be idempotent")
 		assert.NotNil(t, <-done, "done channel did not receive signal")
 		assert.NotNil(t, <-wait, "wait channel did not receive signal")
+	})
+
+	t.Run("shutdown remains idempotent after full shutdown", func(t *testing.T) {
+		t.Parallel()
+
+		var s fx.Shutdowner
+		app := fxtest.New(
+			t,
+			fx.Populate(&s),
+		)
+
+		app.RequireStart()
+		assert.NoError(t, s.Shutdown(), "first shutdown arms the shutdown")
+		app.RequireStop()
+
+		// After a full Stop the coordinator is reset on the next Start.
+		// Calling Shutdown again simply re-arms without error; it must not
+		// panic or run cleanup against the stopped application.
+		app.RequireStart()
+		assert.NoError(t, s.Shutdown(), "shutdown after restart must succeed")
+		app.RequireStop()
 	})
 
 	t.Run("shutdown app before calling Done()", func(t *testing.T) {
@@ -168,6 +192,44 @@ func TestShutdown(t *testing.T) {
 			assert.Equal(t, i, (<-app.Wait()).ExitCode, "run %d", i)
 			app.RequireStop()
 		}
+	})
+
+	t.Run("concurrent shutdown runs cleanup once", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			shutdowner fx.Shutdowner
+			stopCount  int32
+		)
+		app := fxtest.New(
+			t,
+			fx.Populate(&shutdowner),
+			fx.Invoke(func(lc fx.Lifecycle) {
+				lc.Append(fx.Hook{
+					OnStop: func(context.Context) error {
+						atomic.AddInt32(&stopCount, 1)
+						return nil
+					},
+				})
+			}),
+		)
+		app.RequireStart()
+
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// Repeated Shutdown calls must never error and must never
+				// schedule a second cleanup pass.
+				assert.NoError(t, shutdowner.Shutdown())
+			}()
+		}
+		wg.Wait()
+
+		app.RequireStop()
+		assert.Equal(t, int32(1), atomic.LoadInt32(&stopCount),
+			"OnStop must run exactly once regardless of Shutdown call count")
 	})
 }
 

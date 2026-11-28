@@ -27,6 +27,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -137,4 +138,149 @@ func TestStartDoesNotRegisterSignals(t *testing.T) {
 
 	_ = app.Wait() // User signals intent have fx listen for signals. This should call notify
 	assert.True(t, calledNotify, "notify should be called after Wait")
+}
+
+// TestRunDeterministicExitCode verifies that run always reports a
+// deterministic, attributable result: the requested exit code on a clean
+// shutdown, and a non-zero code with the timeout marker when the drain
+// exceeds its deadline.
+func TestRunDeterministicExitCode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("clean shutdown returns requested exit code", func(t *testing.T) {
+		t.Parallel()
+
+		spy := new(fxlog.Spy)
+		app := New(
+			WithLogger(func() fxevent.Logger { return spy }),
+		)
+		done := make(chan ShutdownSignal, 1)
+		done <- ShutdownSignal{Signal: _sigTERM, ExitCode: 7}
+
+		code := app.run(func() <-chan ShutdownSignal { return done })
+		assert.Equal(t, 7, code, "clean shutdown must keep the requested exit code")
+		assert.False(t, app.receivers.coordinator.TimedOut(),
+			"a clean shutdown must not be marked as timed out")
+		assert.Equal(t, []string{
+			"Provided",
+			"Provided",
+			"Provided",
+			"LoggerInitialized",
+			"Started",
+			"Stopping",
+			"Stopped",
+		}, spy.EventTypes(), "observable event order must be preserved")
+	})
+
+	t.Run("drain timeout returns non-zero and marks timeout", func(t *testing.T) {
+		t.Parallel()
+
+		mockClock := fxclock.NewMock()
+		spy := new(fxlog.Spy)
+		app := New(
+			WithLogger(func() fxevent.Logger { return spy }),
+			WithClock(mockClock),
+			StopTimeout(time.Second),
+			Invoke(func(lc Lifecycle) {
+				lc.Append(Hook{
+					OnStop: func(ctx context.Context) error {
+						// Exhaust the stop timeout.
+						mockClock.Add(5 * time.Second)
+						return ctx.Err()
+					},
+				})
+			}),
+		)
+
+		done := make(chan ShutdownSignal, 1)
+		done <- ShutdownSignal{Signal: _sigTERM, ExitCode: 7}
+
+		code := app.run(func() <-chan ShutdownSignal { return done })
+		assert.NotZero(t, code, "a timed-out shutdown must return a non-zero code")
+		assert.True(t, app.receivers.coordinator.TimedOut(),
+			"a drain that hits its deadline must be marked as timed out")
+	})
+}
+
+// TestRunNudgeShortensDrain verifies that a second shutdown signal while
+// the application is draining nudges the in-flight drain to stop promptly,
+// rather than re-running cleanup or waiting for the full deadline.
+func TestRunNudgeShortensDrain(t *testing.T) {
+	t.Parallel()
+
+	var (
+		spy = new(fxlog.Spy)
+
+		mu         sync.Mutex
+		stopCalled int
+	)
+
+	// Feed OS signals through a stubbed relayer so the test can deliver
+	// several termination signals deterministically.
+	signalSink := make(chan os.Signal, 4)
+	app := New(
+		WithLogger(func() fxevent.Logger { return spy }),
+		StopTimeout(time.Minute),
+		Invoke(func(lc Lifecycle) {
+			lc.Append(Hook{
+				OnStart: func(context.Context) error {
+					return nil
+				},
+				OnStop: func(ctx context.Context) error {
+					mu.Lock()
+					stopCalled++
+					mu.Unlock()
+					// Block until a nudge cancels the drain context.
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			})
+		}),
+	)
+	app.receivers.notify = func(ch chan<- os.Signal, _ ...os.Signal) {
+		go func() {
+			for sig := range signalSink {
+				ch <- sig
+			}
+		}()
+	}
+	app.receivers.stopNotify = func(chan<- os.Signal) {}
+	t.Cleanup(func() { close(signalSink) })
+
+	var code int
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		// Drive the run through the real Wait channel, exactly like App.Run.
+		code = app.run(app.Wait)
+	}()
+
+	// First termination signal arms the shutdown and unblocks run.
+	signalSink <- _sigTERM
+
+	// Wait until the OnStop hook is actually draining, guaranteeing that the
+	// drain context has been registered before the nudge arrives.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return stopCalled == 1
+	}, time.Second, time.Millisecond, "OnStop should start draining")
+
+	// Repeated termination signals nudge the bounded drain; cleanup stays
+	// single.
+	signalSink <- _sigINT
+	signalSink <- _sigINT
+
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("nudge did not unblock the drain in time")
+	}
+
+	mu.Lock()
+	assert.Equal(t, 1, stopCalled, "cleanup must run exactly once despite nudges")
+	mu.Unlock()
+	assert.NotZero(t, code, "a nudged (cancelled) drain returns a non-zero code")
+	assert.True(t, app.receivers.coordinator.TimedOut(),
+		"a drain cut short by a nudge must be marked as timed out")
 }

@@ -138,4 +138,83 @@ func TestSignal(t *testing.T) {
 		}()
 		assert.NoError(t, <-gotErr)
 	})
+
+	t.Run("repeated signals nudge without re-arming", func(t *testing.T) {
+		recv := newSignalReceivers()
+		stub := make(chan os.Signal, 3)
+		recv.notify = func(ch chan<- os.Signal, _ ...os.Signal) {
+			go func() {
+				for sig := range stub {
+					ch <- sig
+				}
+			}()
+		}
+		recv.stopNotify = func(chan<- os.Signal) {}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// Bound the drain the way app.run does so nudges have something to
+		// shorten.
+		drainCtx, drainCancel := context.WithCancel(context.Background())
+		defer drainCancel()
+		recv.coordinator.SetDrainCancel(drainCancel)
+
+		recv.Start()
+		stub <- syscall.SIGTERM // first signal arms the shutdown
+		stub <- syscall.SIGINT  // repeats only nudge
+		stub <- syscall.SIGINT
+
+		// Wait for the relayer to process all three signals.
+		require.Eventually(t, func() bool {
+			recv.coordinator.mu.Lock()
+			defer recv.coordinator.mu.Unlock()
+			return recv.coordinator.state == shutdownInProgress &&
+				drainCtx.Err() != nil
+		}, time.Second, time.Millisecond, "repeated signals should nudge the drain")
+
+		// Cleanup is armed exactly once: the state never leaves
+		// shutdownInProgress, and only the first signal initiated it.
+		recv.coordinator.mu.Lock()
+		assert.Equal(t, shutdownInProgress, recv.coordinator.state)
+		recv.coordinator.mu.Unlock()
+
+		// Every signal is still observable through Done/Wait.
+		assert.Equal(t, syscall.SIGINT, <-recv.Done())
+		require.NoError(t, recv.Stop(ctx))
+		close(stub)
+	})
+
+	t.Run("late signal arms an idle coordinator", func(t *testing.T) {
+		recv := newSignalReceivers()
+		stub := make(chan os.Signal, 1)
+		recv.notify = func(ch chan<- os.Signal, _ ...os.Signal) {
+			go func() {
+				for sig := range stub {
+					ch <- sig
+				}
+			}()
+		}
+		recv.stopNotify = func(chan<- os.Signal) {}
+
+		recv.Start()
+		stub <- syscall.SIGTERM
+
+		require.Eventually(t, func() bool {
+			select {
+			case <-recv.Done():
+				return true
+			default:
+				return false
+			}
+		}, time.Second, time.Millisecond, "signal should be broadcast")
+
+		recv.coordinator.mu.Lock()
+		assert.Equal(t, shutdownInProgress, recv.coordinator.state,
+			"a signal on an idle coordinator must arm the shutdown")
+		recv.coordinator.mu.Unlock()
+
+		require.NoError(t, recv.Stop(t.Context()))
+		close(stub)
+	})
 }

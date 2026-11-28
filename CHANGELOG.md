@@ -11,7 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
-- No changes yet.
+### Fixed
+- Repeated termination signals and repeated `Shutdowner.Shutdown` calls no
+  longer re-run application cleanup. The first shutdown request arms the
+  shutdown and every subsequent request only nudges the in-flight drain to
+  stay bounded, making shutdown idempotent. The drain outcome is also
+  recorded so a timeout can be distinguished from a clean completion while
+  the exit code remains deterministic.
 
 ## [1.24.0](https://github.com/uber-go/fx/compare/v1.23.0...v1.24.0) - 2025-05-13
 

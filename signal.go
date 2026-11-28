@@ -46,10 +46,11 @@ func (sig ShutdownSignal) String() string {
 
 func newSignalReceivers() signalReceivers {
 	return signalReceivers{
-		notify:     signal.Notify,
-		stopNotify: signal.Stop,
-		signals:    make(chan os.Signal, 1),
-		b:          &broadcaster{},
+		notify:      signal.Notify,
+		stopNotify:  signal.Stop,
+		signals:     make(chan os.Signal, 1),
+		b:           &broadcaster{},
+		coordinator: &shutdownCoordinator{},
 	}
 }
 
@@ -67,6 +68,11 @@ type signalReceivers struct {
 	// is written to when signal relay has finished shutting down
 	finished chan struct{}
 
+	// coordinates shutdown requests coming from OS signals and from
+	// programmatic Shutdowner.Shutdown calls so that the first request
+	// arms the shutdown and any repeat only nudges the in-flight drain.
+	coordinator *shutdownCoordinator
+
 	// this stub allows us to unit test signal relay functionality
 	notify     func(c chan<- os.Signal, sig ...os.Signal)
 	stopNotify func(c chan<- os.Signal)
@@ -76,18 +82,32 @@ type signalReceivers struct {
 	b *broadcaster
 }
 
+// handleSignal relays a single shutdown signal. The first signal observed by
+// the coordinator arms the shutdown; every repeat signal is a nudge that
+// shortens the in-flight drain without re-running cleanup.
+func (recv *signalReceivers) handleSignal(signal os.Signal) {
+	// Broadcast to every Done/Wait channel and remember the signal so that
+	// channels created later still observe it. Broadcast never blocks.
+	_ = recv.b.Broadcast(ShutdownSignal{Signal: signal})
+
+	// The first signal arms the shutdown; repeats only nudge the drain.
+	if !recv.coordinator.Begin() {
+		recv.coordinator.Nudge()
+	}
+}
+
 func (recv *signalReceivers) relayer() {
 	defer func() {
 		recv.finished <- struct{}{}
 	}()
 
-	select {
-	case <-recv.shutdown:
-		return
-	case signal := <-recv.signals:
-		recv.b.Broadcast(ShutdownSignal{
-			Signal: signal,
-		})
+	for {
+		select {
+		case <-recv.shutdown:
+			return
+		case signal := <-recv.signals:
+			recv.handleSignal(signal)
+		}
 	}
 }
 

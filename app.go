@@ -614,10 +614,27 @@ func (app *App) run(done func() <-chan ShutdownSignal) (exitCode int) {
 	app.log().LogEvent(&fxevent.Stopping{Signal: sig.Signal})
 	exitCode = sig.ExitCode
 
-	stopCtx, cancel := app.clock.WithTimeout(context.Background(), app.StopTimeout())
-	defer cancel()
+	stopCtx, cancelStop := app.clock.WithTimeout(context.Background(), app.StopTimeout())
+	defer cancelStop()
 
-	if err := app.Stop(stopCtx); err != nil {
+	// Register the drain context so that a repeated signal or a repeated
+	// Shutdown call nudges the in-flight drain to wrap up promptly without
+	// re-running any cleanup. The drain remains bounded by StopTimeout
+	// regardless of how many nudges arrive.
+	app.receivers.coordinator.SetDrainCancel(cancelStop)
+	defer app.receivers.coordinator.SetDrainCancel(nil)
+
+	err := app.Stop(stopCtx)
+
+	// Record whether the drain was cut short (deadline or nudge) so the
+	// outcome can be distinguished from a clean completion. The exit code
+	// stays deterministic in both cases. The coordinator is returned to its
+	// idle state on the next Start, so the marker remains observable here.
+	if stopCtx.Err() != nil {
+		app.receivers.coordinator.MarkTimedOut()
+	}
+
+	if err != nil {
 		return 1
 	}
 
@@ -661,6 +678,12 @@ func (app *App) Start(ctx context.Context) (err error) {
 	defer func() {
 		app.log().LogEvent(&fxevent.Started{Err: err})
 	}()
+
+	// Clear any shutdown armed by a previous Start/Stop cycle before running
+	// any OnStart hooks. This runs synchronously at the entry of Start, so a
+	// shutdown requested later during this startup (from an Invoke or an
+	// OnStart hook) is preserved rather than raced and cleared.
+	app.receivers.coordinator.ResetForRestart()
 
 	if app.err != nil {
 		// Some provides failed, short-circuit immediately.

@@ -76,11 +76,26 @@ type shutdowner struct {
 }
 
 // Shutdown broadcasts a signal to all of the application's Done channels
-// and begins the Stop process. Applications can be shut down only after they
-// have finished starting up.
+// and begins the Stop process. A shutdown may be requested while the
+// application is starting up (for example, from an Invoke or an OnStart
+// hook); the request is recorded and takes effect once the application is
+// running.
+//
+// Shutdown is idempotent: the first call arms the shutdown, and any further
+// call while the shutdown is in progress only nudges the in-flight drain to
+// wrap up promptly. Cleanup is never executed more than once, and the exit
+// code supplied to the first call is the one that takes effect.
 func (s *shutdowner) Shutdown(opts ...ShutdownOption) error {
 	for _, opt := range opts {
 		opt.apply(s)
+	}
+
+	coordinator := s.app.receivers.coordinator
+	if !coordinator.Begin() {
+		// A shutdown is already in progress. Nudge the drain and return
+		// without re-broadcasting or re-running any cleanup.
+		coordinator.Nudge()
+		return nil
 	}
 
 	return s.app.receivers.b.Broadcast(ShutdownSignal{
