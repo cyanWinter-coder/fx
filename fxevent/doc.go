@@ -70,4 +70,14 @@
 // The events contain enough information for observability and debugging purposes.
 // If you need more information in them,
 // feel free to open an issue to discuss the addition.
+//
+// # Structured Loggers
+//
+// [ZapLogger] and [SlogLogger] render events from a single shared projection:
+// they emit the same messages, the same field names, and the same field order
+// for every event type. Absent optional values (such as an empty module name)
+// are omitted, duplicate values in set-like lists are collapsed, and errors
+// that cannot be rendered safely are omitted rather than exposed. A custom
+// logger still receives the original [Event] values, including the raw error,
+// through [Logger.LogEvent].
 package fxevent

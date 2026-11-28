@@ -21,8 +21,6 @@
 package fxevent
 
 import (
-	"strings"
-
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -60,188 +58,35 @@ func (l *ZapLogger) logError(msg string, fields ...zap.Field) {
 }
 
 // LogEvent logs the given event to the provided Zap logger.
+//
+// The fields and their order are determined by the shared event projection,
+// so they match the output of SlogLogger.
 func (l *ZapLogger) LogEvent(event Event) {
-	switch e := event.(type) {
-	case *OnStartExecuting:
-		l.logEvent("OnStart hook executing",
-			zap.String("callee", e.FunctionName),
-			zap.String("caller", e.CallerName),
-		)
-	case *OnStartExecuted:
-		if e.Err != nil {
-			l.logError("OnStart hook failed",
-				zap.String("callee", e.FunctionName),
-				zap.String("caller", e.CallerName),
-				zap.Error(e.Err),
-			)
+	for _, record := range projectEvent(event) {
+		fields := zapFields(record.fields)
+		if record.isError {
+			l.logError(record.message, fields...)
 		} else {
-			l.logEvent("OnStart hook executed",
-				zap.String("callee", e.FunctionName),
-				zap.String("caller", e.CallerName),
-				zap.String("runtime", e.Runtime.String()),
-			)
-		}
-	case *OnStopExecuting:
-		l.logEvent("OnStop hook executing",
-			zap.String("callee", e.FunctionName),
-			zap.String("caller", e.CallerName),
-		)
-	case *OnStopExecuted:
-		if e.Err != nil {
-			l.logError("OnStop hook failed",
-				zap.String("callee", e.FunctionName),
-				zap.String("caller", e.CallerName),
-				zap.Error(e.Err),
-			)
-		} else {
-			l.logEvent("OnStop hook executed",
-				zap.String("callee", e.FunctionName),
-				zap.String("caller", e.CallerName),
-				zap.String("runtime", e.Runtime.String()),
-			)
-		}
-	case *Supplied:
-		if e.Err != nil {
-			l.logError("error encountered while applying options",
-				zap.String("type", e.TypeName),
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				moduleField(e.ModuleName),
-				zap.Error(e.Err))
-		} else {
-			l.logEvent("supplied",
-				zap.String("type", e.TypeName),
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				moduleField(e.ModuleName),
-			)
-		}
-	case *Provided:
-		for _, rtype := range e.OutputTypeNames {
-			l.logEvent("provided",
-				zap.String("constructor", e.ConstructorName),
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				moduleField(e.ModuleName),
-				zap.String("type", rtype),
-				maybeBool("private", e.Private),
-			)
-		}
-		if e.Err != nil {
-			l.logError("error encountered while applying options",
-				moduleField(e.ModuleName),
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				zap.Error(e.Err))
-		}
-	case *Replaced:
-		for _, rtype := range e.OutputTypeNames {
-			l.logEvent("replaced",
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				moduleField(e.ModuleName),
-				zap.String("type", rtype),
-			)
-		}
-		if e.Err != nil {
-			l.logError("error encountered while replacing",
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				moduleField(e.ModuleName),
-				zap.Error(e.Err))
-		}
-	case *Decorated:
-		for _, rtype := range e.OutputTypeNames {
-			l.logEvent("decorated",
-				zap.String("decorator", e.DecoratorName),
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				moduleField(e.ModuleName),
-				zap.String("type", rtype),
-			)
-		}
-		if e.Err != nil {
-			l.logError("error encountered while applying options",
-				zap.Strings("stacktrace", e.StackTrace),
-				zap.Strings("moduletrace", e.ModuleTrace),
-				moduleField(e.ModuleName),
-				zap.Error(e.Err))
-		}
-	case *BeforeRun:
-		l.logEvent("before run",
-			zap.String("name", e.Name),
-			zap.String("kind", e.Kind),
-			moduleField(e.ModuleName),
-		)
-	case *Run:
-		if e.Err != nil {
-			l.logError("error returned",
-				zap.String("name", e.Name),
-				zap.String("kind", e.Kind),
-				moduleField(e.ModuleName),
-				zap.Error(e.Err),
-			)
-		} else {
-			l.logEvent("run",
-				zap.String("name", e.Name),
-				zap.String("kind", e.Kind),
-				zap.String("runtime", e.Runtime.String()),
-				moduleField(e.ModuleName),
-			)
-		}
-	case *Invoking:
-		// Do not log stack as it will make logs hard to read.
-		l.logEvent("invoking",
-			zap.String("function", e.FunctionName),
-			moduleField(e.ModuleName),
-		)
-	case *Invoked:
-		if e.Err != nil {
-			l.logError("invoke failed",
-				zap.Error(e.Err),
-				zap.String("stack", e.Trace),
-				zap.String("function", e.FunctionName),
-				moduleField(e.ModuleName),
-			)
-		}
-	case *Stopping:
-		l.logEvent("received signal",
-			zap.String("signal", strings.ToUpper(e.Signal.String())))
-	case *Stopped:
-		if e.Err != nil {
-			l.logError("stop failed", zap.Error(e.Err))
-		}
-	case *RollingBack:
-		l.logError("start failed, rolling back", zap.Error(e.StartErr))
-	case *RolledBack:
-		if e.Err != nil {
-			l.logError("rollback failed", zap.Error(e.Err))
-		}
-	case *Started:
-		if e.Err != nil {
-			l.logError("start failed", zap.Error(e.Err))
-		} else {
-			l.logEvent("started")
-		}
-	case *LoggerInitialized:
-		if e.Err != nil {
-			l.logError("custom logger initialization failed", zap.Error(e.Err))
-		} else {
-			l.logEvent("initialized custom fxevent.Logger", zap.String("function", e.ConstructorName))
+			l.logEvent(record.message, fields...)
 		}
 	}
 }
 
-func moduleField(name string) zap.Field {
-	if len(name) == 0 {
-		return zap.Skip()
+// zapFields renders projected fields as Zap fields.
+func zapFields(fields []logField) []zap.Field {
+	zapFields := make([]zap.Field, len(fields))
+	for i, f := range fields {
+		switch v := f.value.(type) {
+		case string:
+			zapFields[i] = zap.String(f.key, v)
+		case bool:
+			zapFields[i] = zap.Bool(f.key, v)
+		case []string:
+			zapFields[i] = zap.Strings(f.key, v)
+		default:
+			// Unreachable: the projection only produces the types above.
+			zapFields[i] = zap.Skip()
+		}
 	}
-	return zap.String("module", name)
-}
-
-func maybeBool(name string, b bool) zap.Field {
-	if b {
-		return zap.Bool(name, true)
-	}
-	return zap.Skip()
+	return zapFields
 }

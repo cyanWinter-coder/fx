@@ -11,7 +11,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
-- No changes yet.
+
+### Changed
+- `fxevent.ZapLogger` and `fxevent.SlogLogger` now emit the same messages,
+  fields, field order, and levels for every event. Field selection and
+  null-value, duplicate, and ordering rules live in a single shared
+  projection, so the two backends can no longer drift.
+- `Moduletrace` is now a plain list in `SlogLogger` output instead of an
+  index-keyed group, and duplicate module paths are collapsed.
+- Errors that cannot be rendered safely, and errors loggers previously
+  expanded (`errorVerbose`, `errorCauses`), are now omitted so both backends
+  report the same `error` value.
 
 ## [1.24.0](https://github.com/uber-go/fx/compare/v1.23.0...v1.24.0) - 2025-05-13
 
